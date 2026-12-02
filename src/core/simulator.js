@@ -28,6 +28,7 @@ export class Simulator {
     this.show = show;
     this.axisDefs = new Map(show.axes.map((a) => [a.id, a]));
     this.listeners = [];
+    this.stepListeners = [];
     this.axes = new Map();
     for (const a of show.axes) {
       this.axes.set(a.id, { pos: opts.positions?.[a.id] ?? a.home, vel: 0, acc: 0, active: null, fault: null });
@@ -55,6 +56,17 @@ export class Simulator {
   on(fn) {
     this.listeners.push(fn);
     return () => (this.listeners = this.listeners.filter((l) => l !== fn));
+  }
+
+  /**
+   * Call fn(sim) after every step() that advanced a cue, with the stepped pose in place. It runs
+   * before that step's cueComplete / stopped / faulted event, so a clearance check here sees the
+   * final pose of every cue, as preflight does. Kept apart from on() so per-step calls don't
+   * reach the event listeners. Returns an unsubscribe function.
+   */
+  onStep(fn) {
+    this.stepListeners.push(fn);
+    return () => (this.stepListeners = this.stepListeners.filter((l) => l !== fn));
   }
 
   emit(type, data = {}) {
@@ -190,6 +202,9 @@ export class Simulator {
         if (ax.fault === 'overshoot') ax.fault = null; // back in position: a warning, not a hold
       }
     }
+    // Step listeners see every stepped pose, including the last one of a cue, before
+    // finishIfDone() fires cueComplete / stopped / faulted for it.
+    for (const fn of this.stepListeners) fn(this);
     this.finishIfDone();
   }
 
