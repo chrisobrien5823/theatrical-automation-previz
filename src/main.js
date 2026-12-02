@@ -11,7 +11,8 @@ import demoShow from './shows/demo.json';
 import { loadShow } from './core/show.js';
 import { Simulator } from './core/simulator.js';
 import { piecePoses, mountChain } from './core/rig.js';
-import { buildPairs, checkClearance, ConflictTracker, pieceClosestPoints } from './core/clearance.js';
+import { buildPairs, checkClearance, pieceClosestPoints } from './core/clearance.js';
+import { ClearanceWatch } from './core/liveClearance.js';
 import { preflightShow, createPreflightJob } from './core/preflight.js';
 import { createCueScrubber, timelineMarks } from './core/scrub.js';
 import { modelPositions } from './core/edit.js';
@@ -108,7 +109,7 @@ const readouts = createReadouts($('axes'));
 const log = createLog($('log'), $('logCount'), { onJump: (i) => loadStateBefore(i), clearance: () => show?.clearance ?? null });
 
 let project = { raw: demoShow, source: null };
-let show, sim, pairs, pieces, modelView, tracker, preflight, stateBefore;
+let show, sim, pairs, pieces, modelView, watch, preflight, stateBefore;
 let attractIndex = -1; // the cue the booth loop replays: the first one preflight flags when run from home
 let builtSceneKey = null; // sceneKey() of the show the current meshes were built from
 let hits = [];
@@ -230,6 +231,7 @@ function load(raw, source, { keep = false, quiet = false, standby } = {}) {
 
   if (keep && sim && sim.state !== 'idle') {
     sim.stop();
+    watch.muted = true; // finishing the ramp to reload, not playing it
     while (sim.state !== 'idle') sim.step(SIM_STEP);
   }
   const prevPositions = keep && sim ? sim.positions() : null;
@@ -256,8 +258,10 @@ function load(raw, source, { keep = false, quiet = false, standby } = {}) {
   if (prevPositions) positions = Object.fromEntries(show.axes.map((a) => [a.id, prevPositions[a.id] ?? a.modelPosition]));
   else if (source) positions = atModel;
   sim = new Simulator(show, { positions, cueIndex: Math.min(standby ?? prevIndex, show.cues.length) });
+  // The watch listens first, so a cue's windows are closed before onSimEvent reads them.
+  watch = new ClearanceWatch(show, { onSample: logSample, onFlush: logFlush }, { pairs });
+  watch.attach(sim);
   sim.on(onSimEvent);
-  tracker = new ConflictTracker();
   hits = [];
   halted = null;
   caught = null;
@@ -415,17 +419,14 @@ function onSimEvent(ev) {
   preview = null; // GO, STOP, RESET, standby or a jog: the stage is live again, from the real positions
   switch (ev.type) {
     case 'cueStart': {
-      tracker = new ConflictTracker();
       halted = null;
       caught = null;
       framedThisCue = false;
       clashed.delete(show.cues.indexOf(cue)); // a re-run is judged on its own
       log.info(sim.cueDuration >= 0.05 ? `GO Q${cue.id} ${cue.name} (${sim.cueDuration.toFixed(1)} s)` : `GO Q${cue.id} ${cue.name} (instant: axes already in position)`);
-      trackHits(checkClearance(show, sim.positions(), pairs), cue, 0);
       break;
     }
     case 'cueComplete':
-      closeWindows();
       ran.add(show.cues.indexOf(cue));
       setCaught(cue);
       log.info(`Q${cue.id} complete`);
@@ -435,7 +436,6 @@ function onSimEvent(ev) {
       log.info(`STOP during Q${cue.id} at t=${ev.cueTime.toFixed(2)} s`);
       break;
     case 'stopped':
-      closeWindows();
       halted = cue;
       setCaught(cue);
       log.info(`Axes at rest, short of Q${cue.id}'s targets. GO re-runs Q${cue.id} from here.`);
@@ -466,8 +466,9 @@ function onSimEvent(ev) {
   refreshUi();
 }
 
-function trackHits(stepHits, cue, cueTime) {
-  const { opened, closed } = tracker.update(stepHits, cue.id, cueTime);
+// Clearance is sampled by the ClearanceWatch on every 10 ms sim step (see core/liveClearance.js);
+// these hooks only report what it found.
+function logSample({ cue, opened, closed, open }) {
   const cueIndex = show.cues.indexOf(cue);
   for (const w of opened) {
     log.conflictOpened(w, cueIndex);
@@ -475,16 +476,16 @@ function trackHits(stepHits, cue, cueTime) {
     if (!framedThisCue) framedThisCue = frameConflict(w);
   }
   for (const w of closed) log.conflictUpdated(w, true);
-  for (const w of tracker.open.values()) log.conflictUpdated(w, false);
+  for (const w of open.values()) log.conflictUpdated(w, false);
 }
 
-function closeWindows() {
-  for (const w of tracker.flush()) log.conflictUpdated(w, true);
+function logFlush({ windows }) {
+  for (const w of windows) log.conflictUpdated(w, true);
 }
 
 /** After a cue ends (or is stopped), keep its worst conflict on screen until the next GO / RESET. */
 function setCaught(cue) {
-  const windows = tracker.closed.filter((w) => w.cueId === cue.id);
+  const windows = watch.tracker.closed.filter((w) => w.cueId === cue.id);
   if (!windows.length) return;
   const w = windows.reduce((a, b) => (b.minGap < a.minGap ? b : a));
   caught = { cueIndex: show.cues.indexOf(cue), w, more: windows.length - 1 };
@@ -534,7 +535,9 @@ function reset() {
   if (sim.state !== 'idle') {
     sim.stop();
     // Finish the ramp instantly so RESET always works, then home.
+    watch.muted = true;
     while (sim.state !== 'idle') sim.step(SIM_STEP);
+    watch.muted = false;
   }
   sim.reset();
   readouts.clearTraces();
@@ -923,15 +926,11 @@ function frame(now) {
   if (sim.state !== 'idle') {
     simAccumulator += dt * speed;
     showClock += dt * speed;
+    // Every 10 ms step is clearance-checked by the watch (not just every frame), including the
+    // step that finishes a cue, so fast transients are not missed and live matches preflight.
     while (simAccumulator >= SIM_STEP && sim.state !== 'idle') {
-      const cue = sim.activeCue;
       sim.step(SIM_STEP);
       simAccumulator -= SIM_STEP;
-      // Check every 10 ms sim step (not just every frame) so fast transients are not missed.
-      // Skip the step that finished the cue: its windows were already closed by the cueComplete event.
-      if (sim.state !== 'idle' && sim.activeCue === cue) {
-        trackHits(checkClearance(show, sim.positions(), pairs), cue, sim.cueTime);
-      }
     }
     if (sim.state === 'idle') simAccumulator = 0;
   }
