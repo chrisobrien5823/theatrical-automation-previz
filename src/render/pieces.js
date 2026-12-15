@@ -5,7 +5,8 @@
 //   - compound box pieces with no model node: one mesh per collision box
 //   - model pieces: a node lifted out of the imported model and driven by the rig
 // Every piece gets a holder group posed from core poses, so drawing and clearance agree.
-// Rig edits skip this rebuild when sceneKey() (src/core/sceneKey.js) is unchanged: keep the fields it lists in step with what's read here.
+// Rig edits only rebuild the pieces that diffScene() (src/core/sceneDiff.js) names: keep the fields
+// it fingerprints in step with what's read here.
 
 import * as THREE from 'three';
 import { SCENE } from './palette.js';
@@ -24,7 +25,8 @@ export function createPieces(scene, show, modelView = null, modelPoses = null) {
   if (modelView) scene.add(modelView.root);
 
   const items = new Map();
-  const owned = []; // geometries / materials this module created and must dispose
+  const owned = []; // the floor's geometry / material (each piece keeps its own list)
+  let boxesVisible = false;
 
   // Optional stage floor at height 0, for model exports that don't include a deck.
   if (modelView && show.model?.floor) {
@@ -42,11 +44,14 @@ export function createPieces(scene, show, modelView = null, modelPoses = null) {
     group.add(floor);
   }
 
-  for (const p of show.pieces) {
+  for (const p of show.pieces) buildPiece(p);
+
+  function buildPiece(p) {
     const holder = new THREE.Group();
     holder.name = `piece:${p.id}`;
     holder.userData.pieceId = p.id;
-    const item = { holder, mats: [], boxLines: null };
+    // owned: geometries / materials made for this piece; putBack: returns a model node to the drawing
+    const item = { holder, mats: [], boxLines: null, owned: [], putBack: null };
 
     if (p.node && modelView) {
       attachModelNode(p, item);
@@ -56,18 +61,36 @@ export function createPieces(scene, show, modelView = null, modelPoses = null) {
       for (const b of p.boxes) addBoxMesh(p, item, b.size, b.offset, b.yaw, 'box');
     }
 
-    item.boxLines = collisionBoxLines(p);
-    item.boxLines.visible = false;
+    item.boxLines = collisionBoxLines(p, item);
+    item.boxLines.visible = boxesVisible;
     holder.add(item.boxLines);
     group.add(holder);
     items.set(p.id, item);
+  }
+
+  function removePiece(id) {
+    const item = items.get(id);
+    if (!item) return;
+    item.putBack?.();
+    group.remove(item.holder);
+    for (const o of item.owned) o.dispose();
+    items.delete(id);
+  }
+
+  /** Apply a diffScene() result: rebuild only the pieces an edit changed. */
+  function patch(nextShow, nextModelPoses, { remove, build }) {
+    modelPoses = nextModelPoses;
+    // All removals first: a new piece may take over a node that a removed one was holding.
+    for (const id of remove) removePiece(id);
+    const ids = new Set(build);
+    for (const p of nextShow.pieces) if (ids.has(p.id)) buildPiece(p);
   }
 
   function addBoxMesh(p, item, size, offset, yawDeg, shape) {
     const [w, h, d] = size;
     const geom = shape === 'cylinder' ? new THREE.CylinderGeometry(w / 2, w / 2, h, 64) : new THREE.BoxGeometry(w, h, d);
     const mat = new THREE.MeshStandardMaterial({ color: p.color, roughness: 0.75, metalness: 0.05 });
-    owned.push(geom, mat);
+    item.owned.push(geom, mat);
     const mesh = new THREE.Mesh(geom, mat);
     mesh.position.set(...offset);
     mesh.rotation.y = THREE.MathUtils.degToRad(yawDeg);
@@ -79,7 +102,7 @@ export function createPieces(scene, show, modelView = null, modelPoses = null) {
         new THREE.EdgesGeometry(geom),
         new THREE.LineBasicMaterial({ color: p.check ? SCENE.edgeChecked : SCENE.edgeStatic, transparent: true, opacity: p.check ? 0.55 : 0.6 }),
       );
-      owned.push(edges.geometry, edges.material);
+      item.owned.push(edges.geometry, edges.material);
       mesh.add(edges);
     }
     item.holder.add(mesh);
@@ -99,6 +122,16 @@ export function createPieces(scene, show, modelView = null, modelPoses = null) {
       new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), p0.yaw),
       new THREE.Vector3(1, 1, 1),
     );
+    const { parent, matrixAutoUpdate } = obj;
+    const drawnMatrix = obj.matrix.clone();
+    const drawnMaterials = [];
+    item.putBack = () => {
+      for (const [mesh, material] of drawnMaterials) mesh.material = material;
+      obj.matrix.copy(drawnMatrix);
+      obj.matrixAutoUpdate = matrixAutoUpdate;
+      obj.matrixWorldNeedsUpdate = true;
+      parent.add(obj);
+    };
     obj.removeFromParent();
     obj.matrixAutoUpdate = false;
     obj.matrix.copy(frame.invert().multiply(nodeWorld));
@@ -106,9 +139,10 @@ export function createPieces(scene, show, modelView = null, modelPoses = null) {
     // Clone materials so a red highlight on this piece doesn't bleed into static parts that shared them.
     obj.traverse((o) => {
       if (!o.isMesh) return;
+      drawnMaterials.push([o, o.material]);
       const clone = (m) => {
         const c = m.clone();
-        owned.push(c);
+        item.owned.push(c);
         item.mats.push(trackMaterial(c));
         return c;
       };
@@ -116,13 +150,13 @@ export function createPieces(scene, show, modelView = null, modelPoses = null) {
     });
   }
 
-  function collisionBoxLines(p) {
+  function collisionBoxLines(p, item) {
     const g = new THREE.Group();
     if (!p.check) return g;
     for (const b of p.boxes) {
       const geom = new THREE.EdgesGeometry(new THREE.BoxGeometry(...b.size));
       const mat = new THREE.LineBasicMaterial({ color: BOX_LINE, depthTest: false, transparent: true, opacity: 0.9 });
-      owned.push(geom, mat);
+      item.owned.push(geom, mat);
       const lines = new THREE.LineSegments(geom, mat);
       lines.position.set(...b.offset);
       lines.rotation.y = THREE.MathUtils.degToRad(b.yaw);
@@ -164,6 +198,7 @@ export function createPieces(scene, show, modelView = null, modelPoses = null) {
   }
 
   function setBoxesVisible(visible) {
+    boxesVisible = visible;
     for (const it of items.values()) it.boxLines.visible = visible;
   }
 
@@ -181,7 +216,8 @@ export function createPieces(scene, show, modelView = null, modelPoses = null) {
     scene.remove(group);
     if (modelView) scene.remove(modelView.root);
     for (const o of owned) o.dispose();
+    for (const it of items.values()) for (const o of it.owned) o.dispose();
   }
 
-  return { update, highlight, setBoxesVisible, pieceIdOf, holder, group, dispose };
+  return { update, patch, highlight, setBoxesVisible, pieceIdOf, holder, group, dispose };
 }
