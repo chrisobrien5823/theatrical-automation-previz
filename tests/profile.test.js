@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { planMove, planStop } from '../src/core/profile.js';
+import demo from '../src/shows/demo.json';
+import { planMove, planStop, jerkRampTime, defaultJerk } from '../src/core/profile.js';
+import { loadShow } from '../src/core/show.js';
+import { updateAxis } from '../src/ui/editor/rigOps.js';
 
 function sweep(profile, dt = 0.001) {
   const out = [];
@@ -125,6 +128,36 @@ describe('planMove S-curve (jMax set)', () => {
     expect(planMove(0, 1, { vMax: 1, aMax: 1, jMax: Infinity }).shape).not.toBe('scurve');
     expect(() => planMove(0, 1, { vMax: 1, aMax: 1, jMax: 0 })).toThrow();
     expect(() => planMove(0, 1, { vMax: 1, aMax: 1, jMax: -2 })).toThrow();
+  });
+});
+
+describe('S-curve settings for the Rig inspector', () => {
+  it('jerkRampTime is when a full-speed move first reaches its top acceleration', () => {
+    for (const axis of [{ vMax: 12, aMax: 6, jMax: 12 }, { vMax: 0.3, aMax: 0.3, jMax: 0.2 }]) {
+      const tj = jerkRampTime(axis);
+      const p = planMove(0, 100, axis);
+      const peak = p.sample(tj).acc;
+      expect(p.sample(tj / 2).acc).toBeCloseTo(peak / 2, 9); // still building, at a constant rate
+      for (let t = 0; t < p.duration; t += 0.05) expect(p.sample(t).acc).toBeLessThanOrEqual(peak + 1e-9);
+    }
+    expect(jerkRampTime({ vMax: 12, aMax: 6, jMax: 12 })).toBeCloseTo(0.5, 9);
+  });
+
+  it('is 0 for a trapezoid axis', () => {
+    expect(jerkRampTime({ vMax: 1, aMax: 1 })).toBe(0);
+    expect(jerkRampTime({ vMax: 1, aMax: 1, jMax: Infinity })).toBe(0);
+  });
+
+  it('defaultJerk matches the demo axes: accel builds in half a second', () => {
+    for (const a of demo.axes) expect(defaultJerk(a)).toBeCloseTo(a.jMax, 9);
+  });
+
+  it('switching an axis to S-curve and back leaves the show file as it was', () => {
+    const raw = { axes: [{ id: 'lift', type: 'linear', origin: [0, 0, 0], min: 0, max: 3, vMax: 0.3, aMax: 0.3 }], pieces: [], cues: [] };
+    const on = updateAxis(raw, 'lift', { jMax: defaultJerk(raw.axes[0]) });
+    expect(loadShow(on).show.axes[0].jMax).toBeCloseTo(0.6, 9);
+    const off = updateAxis(on, 'lift', { jMax: undefined });
+    expect(JSON.stringify(off.axes)).toBe(JSON.stringify(raw.axes));
   });
 });
 
