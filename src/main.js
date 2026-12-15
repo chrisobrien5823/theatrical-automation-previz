@@ -15,7 +15,7 @@ import { buildPairs, checkClearance, ConflictTracker, pieceClosestPoints } from 
 import { preflightShow, createPreflightJob } from './core/preflight.js';
 import { createCueScrubber, timelineMarks } from './core/scrub.js';
 import { modelPositions } from './core/edit.js';
-import { sceneKey } from './core/sceneKey.js';
+import { sceneParts, diffScene } from './core/sceneDiff.js';
 import { QUALITY_LEVELS, createQualityGovernor, parseQualityParam } from './core/quality.js';
 import { createAttract, attractCueIndex, parseBoothParam } from './core/attract.js';
 import { createScene, CAMERA_PRESETS } from './render/scene.js';
@@ -110,7 +110,7 @@ const log = createLog($('log'), $('logCount'), { onJump: (i) => loadStateBefore(
 let project = { raw: demoShow, source: null };
 let show, sim, pairs, pieces, modelView, tracker, preflight, stateBefore;
 let attractIndex = -1; // the cue the booth loop replays: the first one preflight flags when run from home
-let builtSceneKey = null; // sceneKey() of the show the current meshes were built from
+let builtParts = null; // sceneParts() of the show the current meshes were built from
 let hits = [];
 let ran = new Set(); // cue indices that actually ran since the last reset (the rest before standby were skipped)
 let clashed = new Set(); // the ones among them that were caught inside clearance (their DONE reads DONE / CLASH)
@@ -239,16 +239,20 @@ function load(raw, source, { keep = false, quiet = false, standby } = {}) {
   project = { raw, source };
   show = result.show;
   const atModel = modelPositions(show);
-  // An edit that didn't touch anything the scene is built from keeps the existing meshes.
-  // Poses still follow the new show: frame() applies them from core every frame.
-  const key = sceneKey(show);
-  if (!(keep && pieces && sameSource && key === builtSceneKey)) {
+  // An edit only rebuilds the pieces it changed (often none). Poses still follow the new show:
+  // frame() applies them from core every frame.
+  const parts = sceneParts(show);
+  const modelPoses = piecePoses(show, atModel);
+  const diff = keep && pieces && sameSource ? diffScene(builtParts, parts) : { rebuild: true };
+  if (diff.rebuild) {
     pieces?.dispose();
     modelView = source && show.model ? new ModelView(source, show.model) : null;
-    pieces = createPieces(view.scene, show, modelView, piecePoses(show, atModel));
+    pieces = createPieces(view.scene, show, modelView, modelPoses);
     pieces.setBoxesVisible(mode === 'rig' && boxesVisible);
-    builtSceneKey = key;
+  } else {
+    pieces.patch(show, modelPoses, diff);
   }
+  builtParts = parts;
   pairs = buildPairs(show);
 
   // Model projects start with axes where the drawing shows them; edits keep current positions.
