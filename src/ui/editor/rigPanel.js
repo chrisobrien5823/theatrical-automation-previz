@@ -7,6 +7,7 @@
 import { h, add, select, num, field } from './dom.js';
 import { AXIS_KINDS, makePiece, refitPiece, setMount, createAxisForPiece, updateAxis, originFromPiece, overlappingPiece } from './rigOps.js';
 import { removeAxis, modelPositions } from '../../core/edit.js';
+import { defaultJerk, jerkRampTime } from '../../core/profile.js';
 import { renderCueEditor } from './cueEditor.js';
 import { nodeAt } from '../../model/modelView.js';
 import { unitOf, friendlyName } from '../format.js';
@@ -545,6 +546,11 @@ export function createRigPanel(el, app) {
     const u = unitOf(def);
     const pos = app.sim.positions()[a.id];
     const patch = (p) => app.apply(updateAxis(app.raw, a.id, p));
+    const setJerk = (v) => {
+      if (v > 0) return patch({ jMax: v });
+      app.toast('Jerk must be above 0. For no jerk limit, set Motion to Trapezoid.');
+      rerender(); // put the old value back in the field
+    };
     const descendants = (id) => app.raw.axes.filter((x) => x.parent === id).flatMap((x) => [x.id, ...descendants(x.id)]);
     const parentOptions = [['', '(stage)'], ...app.raw.axes.filter((x) => x.id !== a.id && !descendants(a.id).includes(x.id)).map((x) => [x.id, x.name ?? x.id])];
     const lo = Number.isFinite(def.min) ? def.min : def.modelPosition - 10;
@@ -625,6 +631,26 @@ export function createRigPanel(el, app) {
           field(`Max (${u.pos})`, num(a.max, (v) => patch({ max: v }), { 'data-fk': fk('max') })),
           field(`Speed (${u.vel})`, num(a.vMax, (v) => patch({ vMax: v }), { min: 0, 'data-fk': fk('v') })),
           field(`Accel (${u.pos}/s²)`, num(a.aMax, (v) => patch({ aMax: v }), { min: 0, 'data-fk': fk('a') })),
+          field(
+            'Motion',
+            select(
+              [
+                ['trapezoid', 'Trapezoid'],
+                ['scurve', 'S-curve'],
+              ],
+              def.jMax ? 'scurve' : 'trapezoid',
+              // No jMax in the show file means trapezoid, so switching back drops the field.
+              (v) => patch({ jMax: v === 'scurve' ? defaultJerk(def) : undefined }),
+              { 'data-fk': fk('motion') },
+            ),
+          ),
+          def.jMax
+            ? field(
+                `Jerk (${u.pos}/s³)`,
+                num(a.jMax, setJerk, { min: 0, 'data-fk': fk('j') }),
+                h('span', { class: 'tnum' }, `Accel builds in ${jerkRampTime(def).toFixed(2)} s`),
+              )
+            : h('span'),
         ),
         h(
           'div',

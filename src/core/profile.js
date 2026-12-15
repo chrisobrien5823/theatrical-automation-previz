@@ -93,6 +93,16 @@ function rampTo(v, aMax, jMax) {
   return { tj, ta, time, dist: (v * time) / 2 }; // velocity curve is point-symmetric, so mean speed = v/2
 }
 
+/** Seconds an S-curve axis takes to build up its acceleration on a full-speed move; 0 for a trapezoid axis. */
+export function jerkRampTime({ vMax, aMax, jMax }) {
+  return jMax > 0 && Number.isFinite(jMax) ? rampTo(vMax, aMax, jMax).tj : 0;
+}
+
+/** A starting jerk limit for an axis switched to S-curve: full acceleration builds in 0.5 s. */
+export function defaultJerk({ aMax }) {
+  return aMax / 0.5;
+}
+
 /**
  * Jerk-limited (S-curve) move: up to 7 phases, each with constant jerk.
  *   jerk +J, 0, -J  (accelerate to vPeak) | 0 (cruise) | -J, 0, +J (decelerate to rest)

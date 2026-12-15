@@ -33,8 +33,8 @@ npm run build:single   # dist-single/ one self-contained index.html for USB / fi
    (e.g. a revolve riding a wagon). For a revolve, make the *disc* a piece first so the pivot is its center,
    then attach the scenery to that revolve.
 4. **Axes tab:** drag a slider to jog; clashing pieces turn red with the live gap shown on top.
-   *Setup* holds limits, speed/accel, travel direction, pivot/origin and "Drawn at" (the position
-   the model shows the axis in).
+   *Setup* holds limits, speed/accel, motion (trapezoid, or S-curve with a jerk limit), travel
+   direction, pivot/origin and "Drawn at" (the position the model shows the axis in).
 5. **Cues tab:** **● Record cue** saves the jogged positions (only axes that moved). Edit targets,
    delays and order; preflight ⚠ badges update as you go.
 6. **Save** downloads a `.previz` file (show + model in one file). Work is also autosaved in the
