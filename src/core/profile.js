@@ -104,6 +104,38 @@ export function defaultJerk({ aMax }) {
 }
 
 /**
+ * Chain constant-jerk phases [[seconds, jerk], ...] from speed v0 and acceleration a0. The state at
+ * the start of each phase is integrated once up front. at(t) gives distance s, speed v and
+ * acceleration a, for t in [0, duration].
+ */
+function jerkPhases(phases, v0 = 0, a0 = 0) {
+  const segs = [];
+  let t0 = 0, s = 0, v = v0, a = a0;
+  for (const [dt, j] of phases) {
+    if (!(dt > 0)) continue;
+    segs.push({ t0, j, s, v, a });
+    s += v * dt + (a * dt * dt) / 2 + (j * dt * dt * dt) / 6;
+    v += a * dt + (j * dt * dt) / 2;
+    a += j * dt;
+    t0 += dt;
+  }
+
+  function at(t) {
+    let k = segs.length - 1;
+    while (k > 0 && t < segs[k].t0) k--;
+    const g = segs[k];
+    const u = t - g.t0;
+    return {
+      s: g.s + g.v * u + (g.a * u * u) / 2 + (g.j * u * u * u) / 6,
+      v: g.v + g.a * u + (g.j * u * u) / 2,
+      a: g.a + g.j * u,
+    };
+  }
+
+  return { duration: t0, distance: s, at };
+}
+
+/**
  * Jerk-limited (S-curve) move: up to 7 phases, each with constant jerk.
  *   jerk +J, 0, -J  (accelerate to vPeak) | 0 (cruise) | -J, 0, +J (decelerate to rest)
  * Short moves drop the cruise and/or the constant-acceleration phases.
@@ -130,7 +162,7 @@ function planSCurve(start, target, dist, dir, vMax, aMax, jMax) {
   }
 
   const { tj, ta } = ramp;
-  const phases = [
+  const { duration, at } = jerkPhases([
     [tj, jMax],
     [ta, 0],
     [tj, -jMax],
@@ -138,43 +170,29 @@ function planSCurve(start, target, dist, dir, vMax, aMax, jMax) {
     [tj, -jMax],
     [ta, 0],
     [tj, jMax],
-  ].filter(([dt]) => dt > 0);
-
-  // State (t0, s, v, a) at the start of each phase, integrated once up front.
-  const segs = [];
-  let t0 = 0, s = 0, v = 0, a = 0;
-  for (const [dt, j] of phases) {
-    segs.push({ t0, dt, j, s, v, a });
-    s += v * dt + (a * dt * dt) / 2 + (j * dt * dt * dt) / 6;
-    v += a * dt + (j * dt * dt) / 2;
-    a += j * dt;
-    t0 += dt;
-  }
-  const duration = t0;
+  ]);
 
   function sample(t) {
     if (t <= 0) return { pos: start, vel: 0, acc: 0 };
     if (t >= duration) return { pos: target, vel: 0, acc: 0 };
-    let k = segs.length - 1;
-    while (k > 0 && t < segs[k].t0) k--;
-    const g = segs[k];
-    const u = t - g.t0;
-    const ss = g.s + g.v * u + (g.a * u * u) / 2 + (g.j * u * u * u) / 6;
-    const vv = g.v + g.a * u + (g.j * u * u) / 2;
-    const aa = g.a + g.j * u;
+    const { s, v, a } = at(t);
     // Clamp tiny float overshoot so position never strays outside [start, target].
-    return { pos: start + dir * Math.min(dist, Math.max(0, ss)), vel: dir * vv, acc: dir * aa };
+    return { pos: start + dir * Math.min(dist, Math.max(0, s)), vel: dir * v, acc: dir * a };
   }
 
   return { duration, distance: dist, vPeak, shape: 'scurve', start, target, sample };
 }
 
 /**
- * Controlled stop: decelerate from the current velocity to rest at aMax.
- * Used for STOP (an e-stop style ramp rather than an instant halt).
+ * Controlled stop from the current velocity to rest, braking at up to aMax.
+ *
+ * Without jMax the full brake comes on at once (trapezoid axes, and the hard brakes in faults.js).
+ * With a finite jMax the brake eases on and off, starting from the axis's acceleration `acc`, so an
+ * S-curve axis has no jolt when STOP is pressed. That takes a little longer and travels further.
  */
-export function planStop(pos, vel, { aMax }) {
+export function planStop(pos, vel, { aMax, jMax }, acc = 0) {
   if (Math.abs(vel) < EPS) return holdProfile(pos);
+  if (jMax > 0 && Number.isFinite(jMax)) return planSmoothStop(pos, vel, acc, aMax, jMax);
   const dir = vel > 0 ? 1 : -1;
   const speed = Math.abs(vel);
   const duration = speed / aMax;
@@ -191,6 +209,47 @@ export function planStop(pos, vel, { aMax }) {
   }
 
   return { duration, distance: Math.abs(target - pos), vPeak: speed, shape: 'stop', start: pos, target, sample };
+}
+
+/**
+ * Jerk-limited stop: ramp acceleration down to -brake, hold it, ramp back to 0 just as speed hits 0.
+ * An axis still speeding up gains a little more speed first, because its acceleration can't drop at once.
+ */
+function planSmoothStop(pos, vel, acc, aMax, jMax) {
+  const dir = vel > 0 ? 1 : -1;
+  const v0 = Math.abs(vel);
+  const a0 = dir * acc; // > 0 speeding up, < 0 already slowing down
+  const easeOff = (a0 * a0) / (2 * jMax); // speed change while a0 ramps to 0
+
+  let phases;
+  if (a0 < 0 && v0 <= easeOff) {
+    // Already in the last ease-off of its move: finish it. (v0 = easeOff up to rounding, and this
+    // jerk lands speed and acceleration on 0 together without ever reversing.)
+    phases = [[(2 * v0) / -a0, (a0 * a0) / (2 * v0)]];
+  } else {
+    // Going a0 -> -brake -> 0 changes speed by easeOff - brake^2 / J, and that must equal -v0.
+    // If the brake this needs is over the limit, hold at the limit to lose the rest.
+    const peak = Math.sqrt(jMax * (v0 + easeOff));
+    const brake = Math.min(peak, Math.max(aMax, -a0));
+    const hold = brake < peak ? (v0 + easeOff - (brake * brake) / jMax) / brake : 0;
+    phases = [
+      [(a0 + brake) / jMax, -jMax],
+      [hold, 0],
+      [brake / jMax, jMax],
+    ];
+  }
+
+  const { duration, distance, at } = jerkPhases(phases, v0, a0);
+  const target = pos + dir * distance;
+
+  function sample(t) {
+    if (t <= 0) return { pos, vel, acc };
+    if (t >= duration) return { pos: target, vel: 0, acc: 0 };
+    const { s, v, a } = at(t);
+    return { pos: pos + dir * s, vel: dir * Math.max(0, v), acc: dir * a };
+  }
+
+  return { duration, distance, vPeak: v0 + (a0 > 0 ? easeOff : 0), shape: 'stop', start: pos, target, sample };
 }
 
 function holdProfile(pos) {

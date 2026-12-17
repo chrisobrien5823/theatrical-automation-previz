@@ -63,6 +63,27 @@ describe('Simulator', () => {
     expect(sim.cueIndex).toBe(1);
   });
 
+  it('STOP on an S-curve axis eases the brake on, from the acceleration it had', () => {
+    const smooth = { ...show, axes: show.axes.map((a) => ({ ...a, jMax: 2 })) };
+    // Still speeding up, then cruising.
+    for (const pressed of [0.3, 3]) {
+      const sim = new Simulator(smooth);
+      sim.go();
+      for (let t = 0; t < pressed - 1e-9; t += 0.01) sim.step(0.01);
+      sim.stop();
+      let acc = sim.axisStates()[0].acc;
+      while (sim.state === 'stopping') {
+        sim.step(0.01);
+        const now = sim.axisStates()[0].acc;
+        expect(Math.abs(now - acc)).toBeLessThanOrEqual(2 * 0.01 + 1e-6);
+        acc = now;
+      }
+      expect(sim.state).toBe('idle');
+      expect(sim.cueIndex).toBe(0);
+      expect(sim.positions().x).toBeLessThan(5);
+    }
+  });
+
   it('RESET homes axes and returns to the first cue', () => {
     const sim = new Simulator(show);
     sim.go();
