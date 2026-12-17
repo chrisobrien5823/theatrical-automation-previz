@@ -98,7 +98,7 @@ export class Simulator {
     for (const [id, ax] of this.axes) {
       if (!ax.active || ax.fault === 'stall') continue; // a tripped drive is already braking harder
       const def = this.axisDefs.get(id);
-      ax.active = { profile: planStop(ax.pos, ax.vel, def), startTime: this.cueTime };
+      ax.active = { profile: planStop(ax.pos, ax.vel, def, ax.acc), startTime: this.cueTime };
     }
     this.state = 'stopping';
     this.emit('stopping');
@@ -202,7 +202,7 @@ export class Simulator {
     return { pos: s.pos, vel: s.vel };
   }
 
-  /** Brake one axis from its state at time `at` with `factor` x its aMax. */
+  /** Brake one axis from its state at time `at` with `factor` x its aMax. A fault brakes at once: no jerk limit. */
   brake(id, ax, at, factor) {
     const def = this.axisDefs.get(id);
     const s = this.stateAt(ax, at);

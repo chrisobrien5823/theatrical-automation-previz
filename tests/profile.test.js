@@ -168,4 +168,67 @@ describe('planStop', () => {
     expect(p.target).toBeCloseTo(1, 9); // 2 - 1^2 / (2 * 0.5)
     expect(p.sample(p.duration).vel).toBe(0);
   });
+  // STOP is tried all the way through a full-speed move, a move too short for vMax, and one too short for aMax.
+  const smooth = [
+    [0, 90, { vMax: 12, aMax: 6, jMax: 12 }],
+    [9.5, 8.2, { vMax: 1, aMax: 0.5, jMax: 1 }],
+    [0, 0.05, { vMax: 0.3, aMax: 0.3, jMax: 0.6 }],
+  ];
+  const DT = 0.01;
+
+  it('with jMax: stays inside the limits and never reverses, whenever STOP is pressed', () => {
+    for (const [s, e, lim] of smooth) {
+      const move = planMove(s, e, lim);
+      const dir = Math.sign(e - s);
+      for (let t = DT; t < move.duration; t += 0.07) {
+        const at = move.sample(t);
+        const p = planStop(at.pos, at.vel, lim, at.acc);
+        let prev = at;
+        for (let u = 0; u < p.duration + DT; u += DT) {
+          const x = p.sample(u);
+          expect(Math.abs(x.vel)).toBeLessThanOrEqual(lim.vMax + 1e-9);
+          expect(Math.abs(x.acc)).toBeLessThanOrEqual(lim.aMax + 1e-9);
+          // The brake eases on from the acceleration the move had, so there is no jump at u = 0 either.
+          expect(Math.abs(x.acc - prev.acc)).toBeLessThanOrEqual(lim.jMax * DT + 1e-6);
+          expect((x.pos - prev.pos) * dir).toBeGreaterThanOrEqual(-1e-9);
+          prev = x;
+        }
+        expect(prev).toEqual({ pos: p.target, vel: 0, acc: 0 });
+      }
+    }
+  });
+
+  it('with jMax: never ends past the target the move was heading for', () => {
+    for (const [s, e, lim] of smooth) {
+      const move = planMove(s, e, lim);
+      const dir = Math.sign(e - s);
+      for (let t = DT; t < move.duration; t += 0.07) {
+        const at = move.sample(t);
+        const p = planStop(at.pos, at.vel, lim, at.acc);
+        expect((e - p.target) * dir).toBeGreaterThanOrEqual(-1e-6);
+        expect(t + p.duration).toBeLessThanOrEqual(move.duration + 1e-6);
+      }
+    }
+  });
+
+  it('with jMax: position is the integral of velocity', () => {
+    const lim = { vMax: 12, aMax: 6, jMax: 12 };
+    const p = planStop(10, 8, lim, 6); // pressed while still accelerating
+    let s = 10;
+    const dt = 1e-4;
+    for (let t = 0; t < p.duration; t += dt) s += p.sample(t + dt / 2).vel * dt;
+    expect(s).toBeCloseTo(p.target, 2);
+    expect(p.vPeak).toBeCloseTo(9.5, 9); // gains 6^2 / (2 * 12) before the brake bites
+  });
+
+  it('with jMax: a cruising axis takes aMax/jMax longer than the hard ramp; a huge jMax matches it', () => {
+    const hard = planStop(0, 12, { aMax: 6 });
+    expect(hard.duration).toBeCloseTo(2, 9);
+    expect(hard.target).toBeCloseTo(12, 9);
+    const p = planStop(0, 12, { aMax: 6, jMax: 12 });
+    expect(p.duration).toBeCloseTo(2.5, 9);
+    expect(p.target).toBeCloseTo(15, 9);
+    expect(planStop(0, 12, { aMax: 6, jMax: 1e6 }).target).toBeCloseTo(12, 3);
+    expect(planStop(0, 12, { aMax: 6, jMax: Infinity }).target).toBeCloseTo(12, 9);
+  });
 });

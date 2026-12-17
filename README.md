@@ -14,7 +14,7 @@ npm run build:single   # dist-single/ one self-contained index.html for USB / fi
 ```
 
 ## Controls
-- **GO** (Space), **STOP** (Esc, ramps every axis down at its decel limit), **RESET** (R, all axes home).
+- **GO** (Space), **STOP** (Esc, ramps every axis down at its decel limit; S-curve axes ease into and out of the brake), **RESET** (R, all axes home).
 - Click a cue to put it in standby. Click a conflict in the Log to load the stage state just before that cue and replay it.
 - Camera presets: FOH, SL, SR, Top. Speed 1×/2×/4×.
 - **Load show…** (or drag a `.json` onto the stage) to run your own show file.
